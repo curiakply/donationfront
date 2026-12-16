@@ -4,6 +4,7 @@ import axiosInstance from "../axiosConfig";
 import {
   Button, TextField, Box, Typography, IconButton, Tooltip, Card, CardContent, Chip,
   CircularProgress, Snackbar, Alert, CssBaseline, MenuItem, Divider, Collapse,
+  Dialog, DialogContent, LinearProgress,
 } from "@mui/material";
 import { styled } from "@mui/material/styles";
 import {
@@ -12,6 +13,7 @@ import {
   ExpandMore as ExpandMoreIcon, ExpandLess as ExpandLessIcon,
   CurrencyRupee as RupeeIcon, Person as PersonIcon,
   VolunteerActivism as DonationIcon, AccountBalance as BalanceIcon,
+  PeopleAlt as AllPriestsIcon,
 } from "@mui/icons-material";
 import { jsPDF } from "jspdf";
 import autoTable from "jspdf-autotable";
@@ -50,6 +52,8 @@ const PriestLedger = () => {
   const [priests, setPriests] = useState([]); const [ledger, setLedger] = useState([]); const [summary, setSummary] = useState(null);
   const [loading, setLoading] = useState(false); const [msg, setMsg] = useState(null); const [filtersOpen, setFiltersOpen] = useState(true);
   const [selectedPriest, setSelectedPriest] = useState(""); const [fromDate, setFromDate] = useState(""); const [toDate, setToDate] = useState("");
+  const [allPriestsLoading, setAllPriestsLoading] = useState(false);
+  const [allPriestsProgress, setAllPriestsProgress] = useState({ current: 0, total: 0, priestName: "" });
 
   useEffect(() => { (async () => { try { setPriests((await axiosInstance.get("/priest-ledger")).data.priests || []); } catch { setMsg({ type: "error", text: "Failed to load priests" }); } })(); }, []);
 
@@ -62,13 +66,310 @@ const PriestLedger = () => {
 
   const clear = () => { setSelectedPriest(""); setFromDate(""); setToDate(""); setLedger([]); setSummary(null); };
 
+  // ─── ALL PRIESTS REPORT (Mail Merge) ───────────────────────────────────────
+
+  // Fetch all priests' data in batches of 5 with progress tracking
+  const fetchAllPriestsData = async () => {
+    const total = priests.length;
+    setAllPriestsProgress({ current: 0, total, priestName: "Starting..." });
+    const allResults = [];
+    const batchSize = 5;
+
+    for (let i = 0; i < total; i += batchSize) {
+      const batch = priests.slice(i, i + batchSize);
+      const batchPromises = batch.map((priest) => {
+        const params = { priest: priest._id };
+        if (fromDate) params.from = fromDate;
+        if (toDate) params.to = toDate;
+        return axiosInstance.get("/priest-ledger", { params }).then((res) => ({
+          priestLedger: res.data.ledger || [],
+          priestSummary: res.data.summary || null,
+        })).catch(() => null);
+      });
+
+      const batchResults = await Promise.allSettled(batchPromises);
+      batchResults.forEach((r) => {
+        if (r.status === "fulfilled" && r.value && r.value.priestSummary) {
+          allResults.push(r.value);
+        }
+      });
+
+      const done = Math.min(i + batchSize, total);
+      const lastName = batch[batch.length - 1]?.name || "";
+      setAllPriestsProgress({ current: done, total, priestName: lastName });
+    }
+
+    return allResults;
+  };
+
+  const exportAllPriestsPDF = async () => {
+    if (!priests.length) return;
+    setAllPriestsLoading(true);
+    try {
+      const allData = await fetchAllPriestsData();
+      const doc = new jsPDF({ orientation: "landscape" });
+      let firstPage = true;
+
+      for (const { priestLedger, priestSummary } of allData) {
+
+        // New page for each priest (except the first)
+        if (!firstPage) doc.addPage();
+        firstPage = false;
+
+        let y = 18;
+        doc.setFontSize(16); doc.setFont("helvetica", "bold");
+        doc.text("Priest Donation Ledger", 14, y); y += 10;
+
+        doc.setFontSize(10); doc.setFont("helvetica", "normal");
+        doc.text(`Priest: Fr. ${priestSummary.priest.name}`, 14, y); y += 6;
+
+        if (priestSummary.priest.workingCountry) {
+          doc.text(`Country: ${priestSummary.priest.workingCountry}`, 14, y); y += 6;
+        }
+        if (priestSummary.priest.phone) {
+          doc.text(`Phone: ${priestSummary.priest.phone}`, 14, y); y += 6;
+        }
+
+        const parts = [];
+        if (fromDate) parts.push(`From: ${fmtDate(fromDate)}`);
+        if (toDate) parts.push(`To: ${fmtDate(toDate)}`);
+        if (parts.length) { doc.text(parts.join("  |  "), 14, y); y += 6; }
+
+        const currLines = Object.entries(priestSummary.currencyTotals).map(([c, a]) => `${c}: ${fmtCurrency_PDF(a, c)}`).join("  |  ");
+        doc.setFontSize(9);
+        doc.text(`Total Donations: ${priestSummary.totalDonations}  |  Grand Total INR: ${fmtINR_PDF(priestSummary.totalINR)}`, 14, y); y += 5;
+        if (currLines) { doc.text(`Currency Totals -> ${currLines}`, 14, y); y += 5; }
+        y += 2;
+
+        if (priestLedger.length > 0) {
+          autoTable(doc, {
+            startY: y,
+            head: [["#", "Receivers", "Date", "Purpose", "Currency", "Amount", "INR Amount", "Mode", "Remarks"]],
+            body: priestLedger.map((r) => [
+              r.slNo,
+              r.organization,
+              r.date ? fmtDate(r.date) : "-",
+              r.purpose || "-",
+              r.currency,
+              fmtCurrency_PDF(r.amount, r.currency),
+              fmtINR_PDF(r.inrAmount),
+              r.modeOfTransfer || "-",
+              r.remarks || "-",
+            ]),
+            styles: { fontSize: 7.5, cellPadding: 3 },
+            headStyles: { fillColor: [26, 35, 126], textColor: 255, fontStyle: "bold" },
+          });
+        } else {
+          doc.setFontSize(10); doc.setFont("helvetica", "italic");
+          doc.text("No donations found for this priest.", 14, y);
+        }
+      }
+
+      if (firstPage) {
+        // No data for any priest
+        doc.setFontSize(14); doc.text("No ledger data found for any priest.", 14, 30);
+      }
+
+      const dateSuffix = fromDate || toDate ? `_${fromDate || "start"}_to_${toDate || "end"}` : "";
+      doc.save(`All_Priests_Ledger${dateSuffix}.pdf`);
+      setMsg({ type: "success", text: "All Priests PDF generated successfully" });
+    } catch {
+      setMsg({ type: "error", text: "Failed to generate All Priests report" });
+    } finally {
+      setAllPriestsLoading(false);
+    }
+  };
+
+  const exportAllPriestsWord = async () => {
+    if (!priests.length) return;
+    setAllPriestsLoading(true);
+    try {
+      const allData = await fetchAllPriestsData();
+
+      let html = `<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40">
+<head><meta charset="utf-8"><title>All Priests Donation Ledger</title>
+<style>
+  body { font-family: Calibri, Arial, sans-serif; margin: 40px; }
+  h1 { font-size: 18pt; color: #1a237e; margin-bottom: 4px; }
+  h3 { font-size: 14pt; color: #1a237e; margin-bottom: 4px; page-break-before: always; }
+  h3.first { page-break-before: avoid; }
+  .subtitle { font-size: 10pt; color: #666; margin-bottom: 16px; }
+  table { border-collapse: collapse; width: 100%; margin-top: 12px; }
+  th { background-color: #1a237e; color: #fff; font-size: 10pt; padding: 8px 10px; text-align: left; }
+  td { border: 1px solid #ccc; font-size: 10pt; padding: 6px 10px; vertical-align: top; }
+  .priest-name { font-weight: bold; }
+  .total-cell { font-weight: bold; }
+  .summary-table { margin-bottom: 16px; }
+  .summary-table td { border: none; padding: 2px 12px 2px 0; font-size: 10pt; }
+  .summary-table td.label { font-weight: bold; color: #1a237e; }
+  .no-data { font-style: italic; color: #999; margin: 12px 0; }
+</style></head><body>`;
+
+      let isFirst = true;
+
+      for (const { priestLedger, priestSummary } of allData) {
+        const priestName = priestSummary.priest.name;
+
+        // h3 with page-break-before:always (except first)
+        html += `<h3 class="${isFirst ? "first" : ""}">Priest Donation Ledger - Fr. ${priestName}</h3>`;
+        isFirst = false;
+
+        // Priest details
+        html += `<table class="summary-table">`;
+        if (priestSummary.priest.workingCountry) html += `<tr><td class="label">Country:</td><td>${priestSummary.priest.workingCountry}</td></tr>`;
+        if (priestSummary.priest.phone) html += `<tr><td class="label">Phone:</td><td>${priestSummary.priest.phone}</td></tr>`;
+        html += `<tr><td class="label">Total Donations:</td><td>${priestSummary.totalDonations}</td></tr>`;
+        html += `<tr><td class="label">Grand Total (INR):</td><td>${fmtINR_PDF(priestSummary.totalINR)}</td></tr>`;
+        Object.entries(priestSummary.currencyTotals).forEach(([c, a]) => {
+          if (a > 0) html += `<tr><td class="label">Total (${c}):</td><td>${fmtCurrency_PDF(a, c)}</td></tr>`;
+        });
+        html += `</table>`;
+
+        if (priestLedger.length > 0) {
+          // Build total string
+          const totalParts = [];
+          Object.entries(priestSummary.currencyTotals).forEach(([c, a]) => {
+            if (a > 0) totalParts.push(`${c} ${Number(a).toLocaleString("en-IN", { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`);
+          });
+          const totalStr = totalParts.length ? totalParts.join(", ") : "—";
+          const span = priestLedger.length;
+
+          html += `<table><tr><th>Sl No</th><th>Date</th><th>Purpose</th><th>Currency</th><th>Amount</th><th>Total</th></tr>`;
+          priestLedger.forEach((d, di) => {
+            html += `<tr>`;
+            if (di === 0) {
+              html += `<td class="priest-name" style="text-align:center; vertical-align:middle" rowspan="${span}">1</td>`;
+            }
+            html += `<td>${d.date ? fmtDate(d.date) : ""}</td>`;
+            html += `<td>${d.purpose || ""}</td>`;
+            html += `<td style="text-align:center">${d.currency || ""}</td>`;
+            html += `<td style="text-align:right">${d.amount ? Number(d.amount).toLocaleString("en-IN") : ""}</td>`;
+            if (di === 0) {
+              html += `<td class="total-cell" style="vertical-align:middle" rowspan="${span}">${totalStr}</td>`;
+            }
+            html += `</tr>`;
+          });
+          html += `</table>`;
+        } else {
+          html += `<p class="no-data">No donations found for this priest.</p>`;
+        }
+      }
+
+      html += `</body></html>`;
+
+      const blob = new Blob([html], { type: "application/msword" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      const dateSuffix = fromDate || toDate ? `_${fromDate || "start"}_to_${toDate || "end"}` : "";
+      a.download = `All_Priests_Ledger${dateSuffix}.doc`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setMsg({ type: "success", text: "All Priests Word report generated successfully" });
+    } catch {
+      setMsg({ type: "error", text: "Failed to generate All Priests Word report" });
+    } finally {
+      setAllPriestsLoading(false);
+    }
+  };
+
+  const exportAllPriestsExcel = async () => {
+    if (!priests.length) return;
+    setAllPriestsLoading(true);
+    try {
+      const allData = await fetchAllPriestsData();
+      const wb = XLSX.utils.book_new();
+
+      // Summary sheet with all priests
+      const summaryRows = [["All Priests Donation Ledger"], []];
+      if (fromDate || toDate) {
+        summaryRows.push(["Date Range", `${fromDate ? fmtDate(fromDate) : "All"} to ${toDate ? fmtDate(toDate) : "All"}`]);
+        summaryRows.push([]);
+      }
+      summaryRows.push(["Priest", "Country", "Phone", "Total Donations"]);
+
+      for (const { priestSummary } of allData) {
+        summaryRows.push([
+          `Fr. ${priestSummary.priest.name}`,
+          priestSummary.priest.workingCountry || "",
+          priestSummary.priest.phone || "",
+          priestSummary.totalDonations         
+        ]);
+      }
+
+      const wsSummary = XLSX.utils.aoa_to_sheet(summaryRows);
+      wsSummary["!cols"] = [{ wch: 24 }, { wch: 16 }, { wch: 16 }, { wch: 16 }, { wch: 18 }];
+      XLSX.utils.book_append_sheet(wb, wsSummary, "Summary");
+
+      // Individual sheet per priest
+      for (const { priestLedger, priestSummary } of allData) {
+        const priestName = priestSummary.priest.name;
+        // Sanitize sheet name (max 31 chars, no special chars)
+        let sheetName = `Fr. ${priestName}`.replace(/[\\/*?[\]:]/g, "").substring(0, 31);
+        // Ensure unique sheet name
+        let counter = 1;
+        let baseName = sheetName;
+        while (wb.SheetNames.includes(sheetName)) {
+          sheetName = `${baseName.substring(0, 28)}_${counter}`;
+          counter++;
+        }
+
+        const rows = [
+          [`Priest Donation Ledger - Fr. ${priestName}`],
+          [],
+          ["Country", priestSummary.priest.workingCountry || ""],
+          ["Phone", priestSummary.priest.phone || ""],
+          ["Total Donations", priestSummary.totalDonations],
+          ["Grand Total (INR)", priestSummary.totalINR || 0],
+        ];
+
+        Object.entries(priestSummary.currencyTotals).forEach(([cur, amt]) => {
+          rows.push([`Total (${cur})`, amt]);
+        });
+
+        rows.push([]);
+        rows.push(["Sl No", "Receivers", "Date", "Purpose", "Currency", "Amount", "INR Amount", "Mode", "Remarks"]);
+
+        priestLedger.forEach((r) => {
+          rows.push([
+            r.slNo,
+            r.organization,
+            r.date ? fmtDate(r.date) : "",
+            r.purpose || "",
+            r.currency,
+            r.amount || 0,
+            r.inrAmount || 0,
+            r.modeOfTransfer || "",
+            r.remarks || "",
+          ]);
+        });
+
+        const ws = XLSX.utils.aoa_to_sheet(rows);
+        ws["!cols"] = [
+          { wch: 8 }, { wch: 24 }, { wch: 12 }, { wch: 20 },
+          { wch: 10 }, { wch: 14 }, { wch: 14 }, { wch: 14 }, { wch: 20 },
+        ];
+        XLSX.utils.book_append_sheet(wb, ws, sheetName);
+      }
+
+      const dateSuffix = fromDate || toDate ? `_${fromDate || "start"}_to_${toDate || "end"}` : "";
+      XLSX.writeFile(wb, `All_Priests_Ledger${dateSuffix}.xlsx`);
+      setMsg({ type: "success", text: "All Priests Excel report generated successfully" });
+    } catch {
+      setMsg({ type: "error", text: "Failed to generate All Priests Excel report" });
+    } finally {
+      setAllPriestsLoading(false);
+    }
+  };
+
+  // ─── SINGLE PRIEST EXPORTS (unchanged) ─────────────────────────────────────
+
   const exportPDF = () => {
     if (!ledger.length || !summary) return;
     const doc = new jsPDF({ orientation: "landscape" });
     doc.setFontSize(16); doc.setFont("helvetica", "bold"); doc.text("Priest Donation Ledger", 14, 18);
     doc.setFontSize(10); doc.setFont("helvetica", "normal");
     doc.text(`Priest: Fr. ${summary.priest.name}`, 14, 26);
-    // doc.text(`House Name: ${summary.priest.hname || "-"}`, 14, 32);
     const parts = [];
     if (fromDate) parts.push(`From: ${fmtDate(fromDate)}`);
     if (toDate) parts.push(`To: ${fmtDate(toDate)}`);
@@ -91,7 +392,6 @@ const PriestLedger = () => {
         r.currency,
         fmtCurrency_PDF(r.amount, r.currency),
         fmtINR_PDF(r.inrAmount),
-        // fmtINR_PDF(r.runningTotal),
         r.modeOfTransfer || "-",
         r.remarks || "-",
       ]),
@@ -109,7 +409,6 @@ const PriestLedger = () => {
     if (fromDate) filterParts.push(`From: ${fmtDate(fromDate)}`);
     if (toDate) filterParts.push(`To: ${fmtDate(toDate)}`);
 
-    // Build total string same as donation report
     const totalParts = [];
     Object.entries(summary.currencyTotals).forEach(([c, a]) => {
       if (a > 0) totalParts.push(`${c} ${Number(a).toLocaleString("en-IN", { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`);
@@ -139,7 +438,6 @@ const PriestLedger = () => {
     html += `<table><tr><th>Sl No</th><th>Date</th><th>Purpose</th><th>Currency</th><th>Amount</th><th>Total</th></tr>`;
 
     const span = ledger.length;
-//<td class="priest-name">Fr. ${priestName}</td>
     if (ledger.length === 0) {
       html += `<tr><td class="priest-name" style="text-align:center">1</td><td></td><td></td><td></td><td></td><td class="total-cell">NIL</td></tr>`;
     } else {
@@ -147,7 +445,6 @@ const PriestLedger = () => {
         html += `<tr>`;
         if (di === 0) {
           html += `<td class="priest-name" style="text-align:center; vertical-align:middle" rowspan="${span}">1</td>`;
-          // html += `<td class="priest-name" style="vertical-align:middle" rowspan="${span}">Fr. ${priestName}</td>`;
         }
         html += `<td>${d.date ? fmtDate(d.date) : ""}</td>`;
         html += `<td>${d.purpose || ""}</td>`;
@@ -176,12 +473,10 @@ const PriestLedger = () => {
     const wb = XLSX.utils.book_new();
     const priestName = summary.priest.name;
 
-    // ── Sheet 1: Summary ──
     const summaryRows = [
       ["Priest Donation Ledger"],
       [],
       ["Priest", `Fr. ${priestName}`],
-      // ["House Name", summary.priest.hname || ""],
       ["Country", summary.priest.workingCountry || ""],
       ["Phone", summary.priest.phone || ""],
       [],
@@ -200,7 +495,6 @@ const PriestLedger = () => {
     wsSummary["!cols"] = [{ wch: 22 }, { wch: 24 }];
     XLSX.utils.book_append_sheet(wb, wsSummary, "Summary");
 
-    // ── Sheet 2: Ledger ──
     const ledgerHeaders = ["Sl No", "Receivers","Date", "Purpose", "Currency", "Amount", "INR Amount", "Mode", "Remarks"];
     const ledgerRows = [ledgerHeaders];
     ledger.forEach((r) => {
@@ -212,22 +506,14 @@ const PriestLedger = () => {
         r.currency,
         r.amount || 0,
         r.inrAmount || 0,
-
         r.modeOfTransfer || "",
         r.remarks || "",
       ]);
     });
     const wsLedger = XLSX.utils.aoa_to_sheet(ledgerRows);
     wsLedger["!cols"] = [
-      { wch: 6 },   // Sl No
-      { wch: 24 },  // Receivers
-      { wch: 12 },  // Date
-      { wch: 20 },  // Purpose
-      { wch: 10 },  // Currency
-      { wch: 14 },  // Amount
-      { wch: 14 },  // INR Amount
-      { wch: 14 },  // Mode
-      { wch: 20 },  // Remarks
+      { wch: 6 }, { wch: 24 }, { wch: 12 }, { wch: 20 }, { wch: 10 },
+      { wch: 14 }, { wch: 14 }, { wch: 14 }, { wch: 20 },
     ];
     XLSX.utils.book_append_sheet(wb, wsLedger, "Ledger");
 
@@ -238,19 +524,30 @@ const PriestLedger = () => {
     { accessorKey: "slNo", header: "#", size: 60, Cell: ({ row }) => <Typography variant="body2" sx={{ fontWeight: 600, textAlign: "center", color: "#64748B" }}>{row.original.slNo}</Typography> },
     { accessorKey: "organization", header: "Receivers", size: 180, Cell: ({ row }) => <Typography variant="body2" sx={{ fontWeight: 600, color: "#0F172A" }}>{row.original.organization}</Typography> },
     { accessorKey: "date", header: "Date", size: 120, Cell: ({ row }) => <Typography variant="body2" sx={{ fontWeight: 600, color: "#0F172A" }}>{row.original.date ? fmtDate(row.original.date) : "—"}</Typography> },
-
     { accessorKey: "purpose", header: "Purpose", size: 160, Cell: ({ row }) => <Typography variant="body2" sx={{ color: "#64748B" }}>{row.original.purpose || "—"}</Typography> },
     { accessorKey: "currency", header: "Currency", size: 100, Cell: ({ row }) => <Chip label={row.original.currency} size="small" sx={{ fontWeight: 700, fontSize: "0.7rem", height: 22, bgcolor: "#E8EAF6", color: "#1a237e" }} /> },
     { accessorKey: "amount", header: "Amount", size: 130, Cell: ({ row }) => <Typography variant="body2" sx={{ fontWeight: 700, textAlign: "right", color: "#4f46e5" }}>{fmtCurrency(row.original.amount, row.original.currency)}</Typography> },
     { accessorKey: "inrAmount", header: "INR Amount", size: 130, Cell: ({ row }) => <Typography variant="body2" sx={{ fontWeight: 700, textAlign: "right", color: "#059669" }}>{fmtINR(row.original.inrAmount)}</Typography> },
-    // { accessorKey: "runningTotal", header: "Running Total", size: 150, Cell: ({ row }) => (<Box sx={{ display: "inline-flex", alignItems: "center", gap: 0.5, bgcolor: "#E8EAF6", borderRadius: 1.5, px: 1.5, py: 0.3 }}><RupeeIcon sx={{ fontSize: 14, color: "#1a237e" }} /><Typography variant="body2" sx={{ fontWeight: 800, color: "#1a237e" }}>{fmtINR(row.original.runningTotal)}</Typography></Box>) },
     { accessorKey: "modeOfTransfer", header: "Mode", size: 120, Cell: ({ row }) => <Chip label={row.original.modeOfTransfer || "—"} size="small" variant="outlined" sx={{ fontWeight: 600, fontSize: "0.7rem", height: 22, borderColor: "#C5CAE9", color: "#64748B" }} /> },
     { accessorKey: "remarks", header: "Remarks", size: 150, Cell: ({ row }) => <Typography variant="body2" sx={{ color: "#64748B", fontStyle: row.original.remarks ? "normal" : "italic" }}>{row.original.remarks || "—"}</Typography> },
   ], []);
 
   return (
     <Page><CssBaseline />
-      <StyledCard sx={{ mb: 3 }}><Content><Box sx={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}><Box sx={{ display: "flex", alignItems: "center", gap: 2 }}><IconBox color="#ea580c"><LedgerIcon sx={{ fontSize: 26 }} /></IconBox><Box><GradientText>Priest Ledger</GradientText><Typography variant="body2" sx={{ color: "#64748B" }}>Chronological donation ledger with running balance</Typography></Box></Box><Box sx={{ display: "flex", gap: 1.5 }}><GradientBtn startIcon={<FileDownloadIcon />} onClick={exportExcel} disabled={!ledger.length} sx={{ background: "linear-gradient(135deg, #059669, #047857)", "&:hover": { background: "linear-gradient(135deg, #047857, #059669)" } }}>Export Excel</GradientBtn><GradientBtn startIcon={<FileDownloadIcon />} onClick={exportPDF} disabled={!ledger.length}>Export PDF</GradientBtn><GradientBtn startIcon={<FileDownloadIcon />} onClick={exportWord} disabled={!ledger.length} sx={{ background: "linear-gradient(135deg, #7c3aed, #6d28d9)", "&:hover": { background: "linear-gradient(135deg, #6d28d9, #7c3aed)" } }}>Export Word</GradientBtn></Box></Box></Content></StyledCard>
+      <StyledCard sx={{ mb: 3 }}><Content><Box sx={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 2 }}>
+        <Box sx={{ display: "flex", alignItems: "center", gap: 2 }}><IconBox color="#ea580c"><LedgerIcon sx={{ fontSize: 26 }} /></IconBox><Box><GradientText>Priest Ledger</GradientText><Typography variant="body2" sx={{ color: "#64748B" }}>Chronological donation ledger with running balance</Typography></Box></Box>
+        <Box sx={{ display: "flex", gap: 1.5, flexWrap: "wrap" }}>
+          {/* Single priest exports */}
+          <GradientBtn startIcon={<FileDownloadIcon />} onClick={exportExcel} disabled={!ledger.length} sx={{ background: "linear-gradient(135deg, #059669, #047857)", "&:hover": { background: "linear-gradient(135deg, #047857, #059669)" } }}>Export Excel</GradientBtn>
+          <GradientBtn startIcon={<FileDownloadIcon />} onClick={exportPDF} disabled={!ledger.length}>Export PDF</GradientBtn>
+          <GradientBtn startIcon={<FileDownloadIcon />} onClick={exportWord} disabled={!ledger.length} sx={{ background: "linear-gradient(135deg, #7c3aed, #6d28d9)", "&:hover": { background: "linear-gradient(135deg, #6d28d9, #7c3aed)" } }}>Export Word</GradientBtn>
+          <Divider orientation="vertical" flexItem sx={{ mx: 0.5 }} />
+          {/* All priests exports */}
+          <GradientBtn startIcon={allPriestsLoading ? <CircularProgress size={16} color="inherit" /> : <AllPriestsIcon />} onClick={exportAllPriestsPDF} disabled={!priests.length || allPriestsLoading} sx={{ background: "linear-gradient(135deg, #b91c1c, #991b1b)", "&:hover": { background: "linear-gradient(135deg, #991b1b, #b91c1c)" } }}>All Priests PDF</GradientBtn>
+          <GradientBtn startIcon={allPriestsLoading ? <CircularProgress size={16} color="inherit" /> : <AllPriestsIcon />} onClick={exportAllPriestsWord} disabled={!priests.length || allPriestsLoading} sx={{ background: "linear-gradient(135deg, #c2410c, #9a3412)", "&:hover": { background: "linear-gradient(135deg, #9a3412, #c2410c)" } }}>All Priests Word</GradientBtn>
+          <GradientBtn startIcon={allPriestsLoading ? <CircularProgress size={16} color="inherit" /> : <AllPriestsIcon />} onClick={exportAllPriestsExcel} disabled={!priests.length || allPriestsLoading} sx={{ background: "linear-gradient(135deg, #15803d, #166534)", "&:hover": { background: "linear-gradient(135deg, #166534, #15803d)" } }}>All Priests Excel</GradientBtn>
+        </Box>
+      </Box></Content></StyledCard>
 
       <StyledCard sx={{ mb: 3, overflow: "visible" }}>
         <Box sx={{ p: 2.5, display: "flex", justifyContent: "space-between", alignItems: "center", cursor: "pointer" }} onClick={() => setFiltersOpen(!filtersOpen)}>
@@ -272,7 +569,6 @@ const PriestLedger = () => {
             <Box sx={{ display: "flex", alignItems: "center", gap: 2 }}>
               <IconBox color="#4f46e5" sx={{ width: 50, height: 50, borderRadius: "50%" }}><PersonIcon sx={{ fontSize: 26 }} /></IconBox>
               <Box><GradientText variant="h6">Fr. {summary.priest.name}</GradientText><Typography variant="body2" sx={{ color: "#64748B" }}>{summary.priest.workingCountry ? ` · ${summary.priest.workingCountry}` : ""}{summary.priest.phone ? ` · ${summary.priest.phone}` : ""}</Typography></Box>
-              {/* {summary.priest.hname || ""} */}
             </Box>
           </StyledCard>
 
@@ -297,6 +593,26 @@ const PriestLedger = () => {
       {!loading && !ledger.length && selectedPriest && summary === null && (
         <Box sx={{ textAlign: "center", py: 6 }}><LedgerIcon sx={{ fontSize: 48, color: "#C5CAE9", mb: 1 }} /><Typography variant="body1" sx={{ color: "#64748B" }}>Click "Generate Ledger" to view the donation history</Typography></Box>
       )}
+
+      {/* All Priests Progress Dialog */}
+      <Dialog open={allPriestsLoading} PaperProps={{ sx: { borderRadius: 4, minWidth: 400, p: 1 } }}>
+        <DialogContent sx={{ textAlign: "center", py: 4 }}>
+          <AllPriestsIcon sx={{ fontSize: 48, color: "#1a237e", mb: 2 }} />
+          <Typography variant="h6" sx={{ fontWeight: 700, color: "#1a237e", mb: 1 }}>Generating All Priests Report</Typography>
+          <Typography variant="body2" sx={{ color: "#64748B", mb: 3 }}>
+            {allPriestsProgress.current} of {allPriestsProgress.total} priests processed
+            {allPriestsProgress.priestName ? ` — Fr. ${allPriestsProgress.priestName}` : ""}
+          </Typography>
+          <LinearProgress
+            variant="determinate"
+            value={allPriestsProgress.total ? (allPriestsProgress.current / allPriestsProgress.total) * 100 : 0}
+            sx={{ height: 10, borderRadius: 5, bgcolor: "#E8EAF6", "& .MuiLinearProgress-bar": { borderRadius: 5, background: "linear-gradient(135deg, #1a237e, #0d47a1)" } }}
+          />
+          <Typography variant="caption" sx={{ color: "#94A3B8", mt: 1.5, display: "block" }}>
+            {allPriestsProgress.total ? Math.round((allPriestsProgress.current / allPriestsProgress.total) * 100) : 0}% complete
+          </Typography>
+        </DialogContent>
+      </Dialog>
 
       <Snackbar open={Boolean(msg)} autoHideDuration={5000} onClose={() => setMsg(null)} anchorOrigin={{ vertical: "bottom", horizontal: "right" }}><Alert onClose={() => setMsg(null)} severity={msg?.type || "info"} variant="filled" sx={{ borderRadius: 2, bgcolor: msg?.type === "error" ? "#DC2626" : "#1a237e" }}>{msg?.text}</Alert></Snackbar>
     </Page>
