@@ -4,7 +4,8 @@ import axiosInstance from "../axiosConfig";
 import {
   Button, TextField, Box, Typography, IconButton, Tooltip, Card, CardContent, Chip,
   CircularProgress, Snackbar, Alert, CssBaseline, MenuItem, Divider, Collapse,
-  Dialog, DialogContent, LinearProgress,
+  Dialog, DialogContent, DialogTitle, DialogActions, LinearProgress,
+  Checkbox, FormControlLabel,
 } from "@mui/material";
 import { styled } from "@mui/material/styles";
 import {
@@ -18,6 +19,7 @@ import {
 import { jsPDF } from "jspdf";
 import autoTable from "jspdf-autotable";
 import * as XLSX from "xlsx";
+import JSZip from "jszip";
 
 const Page = styled(Box)(() => ({ backgroundColor: "#f8fafc", minHeight: "100vh", padding: 24 }));
 const StyledCard = styled(Card)(() => ({ backgroundColor: "#fff", borderRadius: 16, boxShadow: "0 4px 6px -1px rgba(0,0,0,0.1), 0 2px 4px -1px rgba(0,0,0,0.06)", transition: "all 0.3s ease", "&:hover": { transform: "translateY(-4px)", boxShadow: "0 10px 15px -3px rgba(0,0,0,0.1)" } }));
@@ -54,6 +56,8 @@ const PriestLedger = () => {
   const [selectedPriest, setSelectedPriest] = useState(""); const [fromDate, setFromDate] = useState(""); const [toDate, setToDate] = useState("");
   const [allPriestsLoading, setAllPriestsLoading] = useState(false);
   const [allPriestsProgress, setAllPriestsProgress] = useState({ current: 0, total: 0, priestName: "" });
+  const [selectPriestsOpen, setSelectPriestsOpen] = useState(false);
+  const [selectedPriestIds, setSelectedPriestIds] = useState([]);
 
   useEffect(() => { (async () => { try { setPriests((await axiosInstance.get("/priest-ledger")).data.priests || []); } catch { setMsg({ type: "error", text: "Failed to load priests" }); } })(); }, []);
 
@@ -101,6 +105,164 @@ const PriestLedger = () => {
 
     return allResults;
   };
+
+  // Helper: build a single-priest PDF and return as ArrayBuffer
+  const buildSinglePriestPDF = (priestLedger, priestSummary) => {
+    const doc = new jsPDF({ orientation: "landscape" });
+
+    let y = 18;
+    doc.setFontSize(16); doc.setFont("helvetica", "bold");
+    doc.text("Priest Donation Ledger", 14, y); y += 10;
+
+    doc.setFontSize(10); doc.setFont("helvetica", "normal");
+    doc.text(`Priest: Fr. ${priestSummary.priest.name}`, 14, y); y += 6;
+
+    if (priestSummary.priest.workingCountry) {
+      doc.text(`Country: ${priestSummary.priest.workingCountry}`, 14, y); y += 6;
+    }
+    if (priestSummary.priest.phone) {
+      doc.text(`Phone: ${priestSummary.priest.phone}`, 14, y); y += 6;
+    }
+
+    const parts = [];
+    if (fromDate) parts.push(`From: ${fmtDate(fromDate)}`);
+    if (toDate) parts.push(`To: ${fmtDate(toDate)}`);
+    if (parts.length) { doc.text(parts.join("  |  "), 14, y); y += 6; }
+
+    const currLines = Object.entries(priestSummary.currencyTotals).map(([c, a]) => `${c}: ${fmtCurrency_PDF(a, c)}`).join("  |  ");
+    doc.setFontSize(9);
+    doc.text(`Total Donations: ${priestSummary.totalDonations}  |  Grand Total INR: ${fmtINR_PDF(priestSummary.totalINR)}`, 14, y); y += 5;
+    if (currLines) { doc.text(`Currency Totals -> ${currLines}`, 14, y); y += 5; }
+    y += 2;
+
+    if (priestLedger.length > 0) {
+      autoTable(doc, {
+        startY: y,
+        head: [["#", "Receivers", "Date", "Purpose", "Currency", "Amount", "INR Amount", "Mode", "Remarks"]],
+        body: priestLedger.map((r) => [
+          r.slNo,
+          r.organization,
+          r.date ? fmtDate(r.date) : "-",
+          r.purpose || "-",
+          r.currency,
+          fmtCurrency_PDF(r.amount, r.currency),
+          fmtINR_PDF(r.inrAmount),
+          r.modeOfTransfer || "-",
+          r.remarks || "-",
+        ]),
+        styles: { fontSize: 7.5, cellPadding: 3 },
+        headStyles: { fillColor: [26, 35, 126], textColor: 255, fontStyle: "bold" },
+      });
+    } else {
+      doc.setFontSize(10); doc.setFont("helvetica", "italic");
+      doc.text("No donations found for this priest.", 14, y);
+    }
+
+    return doc.output("arraybuffer");
+  };
+
+  // ─── INDIVIDUAL PDFs (one per priest, zipped) ──────────────────────────────
+
+  const exportIndividualPDFs = async () => {
+    if (!priests.length) return;
+    setAllPriestsLoading(true);
+    try {
+      const allData = await fetchAllPriestsData();
+      const zip = new JSZip();
+
+      for (const { priestLedger, priestSummary } of allData) {
+        const pdfBuffer = buildSinglePriestPDF(priestLedger, priestSummary);
+        const fileName = `Priest_Ledger_Fr_${priestSummary.priest.name.replace(/\s/g, "_")}.pdf`;
+        zip.file(fileName, pdfBuffer);
+      }
+
+      const zipBlob = await zip.generateAsync({ type: "blob" });
+      const url = URL.createObjectURL(zipBlob);
+      const a = document.createElement("a");
+      a.href = url;
+      const dateSuffix = fromDate || toDate ? `_${fromDate || "start"}_to_${toDate || "end"}` : "";
+      a.download = `Individual_Priest_Ledgers${dateSuffix}.zip`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setMsg({ type: "success", text: `${allData.length} individual PDF files zipped and downloaded` });
+    } catch {
+      setMsg({ type: "error", text: "Failed to generate individual PDFs" });
+    } finally {
+      setAllPriestsLoading(false);
+    }
+  };
+
+  // ─── SELECTED PRIESTS INDIVIDUAL PDFs (ZIP) ────────────────────────────────
+
+  const openSelectPriestsDialog = () => {
+    setSelectedPriestIds([]);
+    setSelectPriestsOpen(true);
+  };
+
+  const togglePriestSelection = (id) => {
+    setSelectedPriestIds((prev) => prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]);
+  };
+
+  const toggleSelectAll = () => {
+    setSelectedPriestIds((prev) => prev.length === priests.length ? [] : priests.map((p) => p._id));
+  };
+
+  const exportSelectedPriestPDFs = async () => {
+    if (!selectedPriestIds.length) return;
+    setSelectPriestsOpen(false);
+    setAllPriestsLoading(true);
+    try {
+      const selectedPriests = priests.filter((p) => selectedPriestIds.includes(p._id));
+      const total = selectedPriests.length;
+      setAllPriestsProgress({ current: 0, total, priestName: "Starting..." });
+      const allResults = [];
+      const batchSize = 5;
+      for (let i = 0; i < total; i += batchSize) {
+        const batch = selectedPriests.slice(i, i + batchSize);
+        const batchPromises = batch.map((priest) => {
+          const params = { priest: priest._id };
+          if (fromDate) params.from = fromDate;
+          if (toDate) params.to = toDate;
+          return axiosInstance.get("/priest-ledger", { params }).then((res) => ({
+            priestLedger: res.data.ledger || [],
+            priestSummary: res.data.summary || null,
+          })).catch(() => null);
+        });
+        const batchResults = await Promise.allSettled(batchPromises);
+        batchResults.forEach((r) => {
+          if (r.status === "fulfilled" && r.value && r.value.priestSummary) {
+            allResults.push(r.value);
+          }
+        });
+        const done = Math.min(i + batchSize, total);
+        const lastName = batch[batch.length - 1]?.name || "";
+        setAllPriestsProgress({ current: done, total, priestName: lastName });
+      }
+
+      const zip = new JSZip();
+      for (const { priestLedger, priestSummary } of allResults) {
+        const pdfBuffer = buildSinglePriestPDF(priestLedger, priestSummary);
+        const fileName = `Priest_Ledger_Fr_${priestSummary.priest.name.replace(/\s/g, "_")}.pdf`;
+        zip.file(fileName, pdfBuffer);
+      }
+
+      const zipBlob = await zip.generateAsync({ type: "blob" });
+      const url = URL.createObjectURL(zipBlob);
+      const a = document.createElement("a");
+      a.href = url;
+      const dateSuffix = fromDate || toDate ? `_${fromDate || "start"}_to_${toDate || "end"}` : "";
+      a.download = `Selected_Priest_Ledgers${dateSuffix}.zip`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setMsg({ type: "success", text: `${allResults.length} individual PDF files zipped and downloaded` });
+    } catch {
+      setMsg({ type: "error", text: "Failed to generate selected priest PDFs" });
+    } finally {
+      setAllPriestsLoading(false);
+    }
+  };
+
+  // ─── ALL PRIESTS COMBINED PDF ──────────────────────────────────────────────
 
   const exportAllPriestsPDF = async () => {
     if (!priests.length) return;
@@ -546,6 +708,8 @@ const PriestLedger = () => {
           <GradientBtn startIcon={allPriestsLoading ? <CircularProgress size={16} color="inherit" /> : <AllPriestsIcon />} onClick={exportAllPriestsPDF} disabled={!priests.length || allPriestsLoading} sx={{ background: "linear-gradient(135deg, #b91c1c, #991b1b)", "&:hover": { background: "linear-gradient(135deg, #991b1b, #b91c1c)" } }}>All Priests PDF</GradientBtn>
           <GradientBtn startIcon={allPriestsLoading ? <CircularProgress size={16} color="inherit" /> : <AllPriestsIcon />} onClick={exportAllPriestsWord} disabled={!priests.length || allPriestsLoading} sx={{ background: "linear-gradient(135deg, #c2410c, #9a3412)", "&:hover": { background: "linear-gradient(135deg, #9a3412, #c2410c)" } }}>All Priests Word</GradientBtn>
           <GradientBtn startIcon={allPriestsLoading ? <CircularProgress size={16} color="inherit" /> : <AllPriestsIcon />} onClick={exportAllPriestsExcel} disabled={!priests.length || allPriestsLoading} sx={{ background: "linear-gradient(135deg, #15803d, #166534)", "&:hover": { background: "linear-gradient(135deg, #166534, #15803d)" } }}>All Priests Excel</GradientBtn>
+          {/* <GradientBtn startIcon={allPriestsLoading ? <CircularProgress size={16} color="inherit" /> : <AllPriestsIcon />} onClick={exportIndividualPDFs} disabled={!priests.length || allPriestsLoading} sx={{ background: "linear-gradient(135deg, #6d28d9, #4c1d95)", "&:hover": { background: "linear-gradient(135deg, #4c1d95, #6d28d9)" } }}>Individual PDFs (ZIP)</GradientBtn> */}
+          <GradientBtn startIcon={<AllPriestsIcon />} onClick={openSelectPriestsDialog} disabled={!priests.length || allPriestsLoading} sx={{ background: "linear-gradient(135deg, #0369a1, #075985)", "&:hover": { background: "linear-gradient(135deg, #075985, #0369a1)" } }}>Select Priests PDF</GradientBtn>
         </Box>
       </Box></Content></StyledCard>
 
@@ -593,6 +757,36 @@ const PriestLedger = () => {
       {!loading && !ledger.length && selectedPriest && summary === null && (
         <Box sx={{ textAlign: "center", py: 6 }}><LedgerIcon sx={{ fontSize: 48, color: "#C5CAE9", mb: 1 }} /><Typography variant="body1" sx={{ color: "#64748B" }}>Click "Generate Ledger" to view the donation history</Typography></Box>
       )}
+
+      {/* Select Priests Dialog */}
+      <Dialog open={selectPriestsOpen} onClose={() => setSelectPriestsOpen(false)} PaperProps={{ sx: { borderRadius: 4, minWidth: 420, maxHeight: "80vh" } }}>
+        <DialogTitle sx={{ fontWeight: 700, color: "#1a237e", pb: 1 }}>
+          Select Priests for Individual PDFs
+          <Typography variant="body2" sx={{ color: "#64748B", mt: 0.5 }}>
+            {selectedPriestIds.length} of {priests.length} selected
+          </Typography>
+        </DialogTitle>
+        <DialogContent dividers sx={{ py: 1 }}>
+          <FormControlLabel
+            control={<Checkbox checked={selectedPriestIds.length === priests.length && priests.length > 0} indeterminate={selectedPriestIds.length > 0 && selectedPriestIds.length < priests.length} onChange={toggleSelectAll} sx={{ color: "#1a237e", "&.Mui-checked": { color: "#1a237e" } }} />}
+            label={<Typography sx={{ fontWeight: 700 }}>Select All</Typography>}
+            sx={{ mb: 1, borderBottom: "1px solid #E2E8F0", width: "100%", pb: 1 }}
+          />
+          {priests.map((p) => (
+            <FormControlLabel key={p._id}
+              control={<Checkbox checked={selectedPriestIds.includes(p._id)} onChange={() => togglePriestSelection(p._id)} sx={{ color: "#1a237e", "&.Mui-checked": { color: "#1a237e" } }} />}
+              label={`Fr. ${p.name}${p.hname ? ` (${p.hname})` : ""}`}
+              sx={{ display: "block", ml: 0, "& .MuiFormControlLabel-label": { fontSize: "0.9rem" } }}
+            />
+          ))}
+        </DialogContent>
+        <DialogActions sx={{ px: 3, py: 2 }}>
+          <Button onClick={() => setSelectPriestsOpen(false)} sx={{ color: "#64748B", textTransform: "none" }}>Cancel</Button>
+          <GradientBtn onClick={exportSelectedPriestPDFs} disabled={!selectedPriestIds.length} sx={{ px: 4 }}>
+            Generate {selectedPriestIds.length} PDF{selectedPriestIds.length !== 1 ? "s" : ""}
+          </GradientBtn>
+        </DialogActions>
+      </Dialog>
 
       {/* All Priests Progress Dialog */}
       <Dialog open={allPriestsLoading} PaperProps={{ sx: { borderRadius: 4, minWidth: 400, p: 1 } }}>

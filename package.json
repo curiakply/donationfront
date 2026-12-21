@@ -31,6 +31,7 @@
     "jquery": "^3.7.1",
     "jspdf": "^2.5.2",
     "jspdf-autotable": "^3.8.4",
+    "jszip": "^3.10.2",
     "lodash": "^4.17.21",
     "lucide-react": "^0.464.0",
     "material-react-table": "^3.0.1",
