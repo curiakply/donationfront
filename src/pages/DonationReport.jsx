@@ -103,6 +103,8 @@ const DonationReport = () => {
   const [fromDate, setFromDate] = useState("");
   const [toDate, setToDate] = useState("");
   const [country, setCountry] = useState("");
+  const [priestStatus, setPriestStatus] = useState("active"); // "all" | "active" | "inactive"
+  const [allReport, setAllReport] = useState([]);
 
   useEffect(() => { fetch(); }, []);
 
@@ -115,24 +117,36 @@ const DonationReport = () => {
       if (country) params.country = country;
       const res = await axiosInstance.get("/donation-report", { params });
 
-      // ── Filter: only priests who were active during the entire report period ──
-      const filtered = (res.data.report || []).filter((r) =>
-        wasActiveDuring(r.priest, fromDate, toDate)
-      );
-      setReport(filtered);
+      const all = res.data.report || [];
+      setAllReport(all);
       setCountries(res.data.countries || []);
-
-      const contributingPriests = filtered.filter((r) => !r.isNil).length;
-      setSummary({
-        totalPriests: filtered.length,
-        contributingPriests,
-        nilPriests: filtered.filter((r) => r.isNil).length,
-        grandTotalINR: filtered.reduce((s, r) => s + (r.totalINR || 0), 0),
-        grandTotalDonations: filtered.reduce((s, r) => s + (r.donationCount || 0), 0),
-      });
     } catch { setMsg({ type: "error", text: "Failed to generate report" }); }
     finally { setLoading(false); }
   }, [fromDate, toDate, country]);
+
+  // ── Client-side filter by priest status ──
+  const filteredReport = useMemo(() => {
+    return allReport.filter((r) => {
+      const isActive = wasActiveDuring(r.priest, fromDate, toDate);
+      if (priestStatus === "active") return isActive;
+      if (priestStatus === "inactive") return !isActive;
+      return true; // "all"
+    });
+  }, [allReport, priestStatus, fromDate, toDate]);
+
+  useEffect(() => {
+    setReport(filteredReport);
+    const contributingPriests = filteredReport.filter((r) => !r.isNil).length;
+    const inactivePriests = filteredReport.filter((r) => !wasActiveDuring(r.priest, fromDate, toDate)).length;
+    setSummary({
+      totalPriests: filteredReport.length,
+      contributingPriests,
+      nilPriests: filteredReport.filter((r) => r.isNil).length,
+      inactivePriests,
+      grandTotalINR: filteredReport.reduce((s, r) => s + (r.totalINR || 0), 0),
+      grandTotalDonations: filteredReport.reduce((s, r) => s + (r.donationCount || 0), 0),
+    });
+  }, [filteredReport]);
 
   const exportPDF = () => {
     if (!report.length) return;
@@ -148,37 +162,58 @@ const DonationReport = () => {
     if (fromDate) parts.push(`From: ${fmtDate(fromDate)}`);
     if (toDate) parts.push(`To: ${fmtDate(toDate)}`);
     if (country) parts.push(`Country: ${country}`);
-    doc.text(parts.length ? parts.join("  |  ") : "All records", margin, 25);
+    parts.push(`Status: ${priestStatus === "all" ? "All" : priestStatus === "inactive" ? "Inactive" : "Active"}`);
+    doc.text(parts.join("  |  "), margin, 25);
     if (summary) doc.text(`Priests: ${summary.totalPriests}  |  Contributors: ${summary.contributingPriests}  |  NIL: ${summary.nilPriests}  |  Total: ${fmtINR_PDF(summary.grandTotalINR)}`, margin, 31);
 
     // Column widths (proportions of tableW)
-    const colRatios = [0.06, 0.18, 0.12, 0.24, 0.1, 0.12, 0.18];
+    // Columns: Sl No | Priest Name | Date | Purpose | Currency | Amount | Remarks | Total
+    const colRatios = [0.05, 0.15, 0.10, 0.18, 0.08, 0.10, 0.17, 0.17];
     const colW = colRatios.map((r) => r * tableW);
     const rowH = 8;
     const pad = 3;
     let curY = 36;
+
+    const lineH = 3.5; // line height for wrapped text
+
+    // Calculate how many lines text needs in a cell of given width
+    const calcLines = (text, w) => {
+      if (!text) return 1;
+      doc.setFontSize(8);
+      const maxW = w - pad * 2;
+      const lines = doc.splitTextToSize(String(text), maxW);
+      return Math.max(lines.length, 1);
+    };
 
     const drawCell = (x, y, w, h, text, opts = {}) => {
       doc.setDrawColor(0, 0, 0);
       doc.setLineWidth(0.2);
       doc.rect(x, y, w, h);
       if (text) {
-        doc.setFontSize(opts.fontSize || 8);
+        const fontSize = opts.fontSize || 8;
+        doc.setFontSize(fontSize);
         doc.setFont("helvetica", opts.bold ? "bold" : "normal");
         doc.setTextColor(opts.textColor || 0);
-        const textY = y + h / 2 + 3;
-        if (opts.align === "center") {
-          doc.text(String(text), x + w / 2, textY, { align: "center" });
-        } else if (opts.align === "right") {
-          doc.text(String(text), x + w - pad, textY, { align: "right" });
-        } else {
-          doc.text(String(text), x + pad, textY);
-        }
+        const maxW = w - pad * 2;
+        const lines = doc.splitTextToSize(String(text), maxW);
+        const totalTextH = lines.length * lineH;
+        const startY = y + (h - totalTextH) / 2 + lineH * 0.75;
+        lines.forEach((line, li) => {
+          const ly = startY + li * lineH;
+          if (ly > y + h - 1) return;
+          if (opts.align === "center") {
+            doc.text(line, x + w / 2, ly, { align: "center" });
+          } else if (opts.align === "right") {
+            doc.text(line, x + w - pad, ly, { align: "right" });
+          } else {
+            doc.text(line, x + pad, ly);
+          }
+        });
       }
     };
 
     const drawHeaderRow = () => {
-      const headers = ["Sl No", "Priest Name", "Date", "Purpose", "Currency", "Amount", "Total"];
+      const headers = ["Sl No", "Priest Name", "Date", "Purpose", "Currency", "Amount", "Remarks", "Total"];
       let x = margin;
       headers.forEach((h, ci) => {
         doc.setFillColor(26, 35, 126);
@@ -220,42 +255,57 @@ const DonationReport = () => {
       }
       const totalStr = totalParts.length ? totalParts.join(", ") : (r.isNil ? "NIL" : "—");
 
-      const groupH = rowCount * rowH;
+      // Draw individual donation rows (columns 2-6: Date, Purpose, Currency, Amount, Remarks)
+      // Calculate per-row heights based on text wrapping
+      const donRowHeights = [];
+      if (donations.length === 0) {
+        donRowHeights.push(rowH);
+      } else {
+        donations.forEach((d) => {
+          const vals = [d.purpose || "", d.remarks || "", `Fr. ${r.priest.name}`];
+          const widths = [colW[3], colW[6], colW[1]];
+          let maxLines = 1;
+          vals.forEach((v, vi) => { maxLines = Math.max(maxLines, calcLines(v, widths[vi])); });
+          donRowHeights.push(Math.max(rowH, maxLines * lineH + 4));
+        });
+      }
+
+      const groupH = donRowHeights.reduce((s, h) => s + h, 0);
       checkPageBreak(groupH);
       const groupStartY = curY;
 
-      // Draw individual donation rows (columns 2-5: Date, Purpose, Currency, Amount)
       if (donations.length === 0) {
-        // NIL priest — draw empty middle cells
         let x = margin + colW[0] + colW[1];
-        for (let ci = 2; ci <= 5; ci++) {
-          drawCell(x, curY, colW[ci], rowH, "");
+        for (let ci = 2; ci <= 6; ci++) {
+          drawCell(x, curY, colW[ci], donRowHeights[0], "");
           x += colW[ci];
         }
-        curY += rowH;
+        curY += donRowHeights[0];
       } else {
-        donations.forEach((d) => {
+        donations.forEach((d, di) => {
+          const thisRowH = donRowHeights[di];
           let x = margin + colW[0] + colW[1];
           const vals = [
             fmtDate(d.date),
             d.purpose || "",
             d.currency || "",
             d.amount ? Number(d.amount).toLocaleString("en-IN") : "",
+            d.remarks || "",
           ];
-          const aligns = ["left", "left", "center", "right"];
+          const aligns = ["left", "left", "center", "right", "left"];
           vals.forEach((v, vi) => {
-            drawCell(x, curY, colW[vi + 2], rowH, v, { align: aligns[vi] });
+            drawCell(x, curY, colW[vi + 2], thisRowH, v, { align: aligns[vi] });
             x += colW[vi + 2];
           });
-          curY += rowH;
+          curY += thisRowH;
         });
       }
 
-      // Draw merged cells: Sl No (col 0), Priest Name (col 1), Total (col 6)
+      // Draw merged cells: Sl No (col 0), Priest Name (col 1), Total (col 7)
       const mergedCols = [
         { ci: 0, text: String(i + 1), align: "center", bold: true },
         { ci: 1, text: `Fr. ${r.priest.name}`, align: "left", bold: true },
-        { ci: 6, text: totalStr, align: "left", bold: true },
+        { ci: 7, text: totalStr, align: "left", bold: true },
       ];
       mergedCols.forEach(({ ci, text, align, bold }) => {
         let x = margin;
@@ -273,6 +323,7 @@ const DonationReport = () => {
     if (fromDate) filterParts.push(`From: ${fmtDate(fromDate)}`);
     if (toDate) filterParts.push(`To: ${fmtDate(toDate)}`);
     if (country) filterParts.push(`Country: ${country}`);
+    filterParts.push(`Status: ${priestStatus === "all" ? "All" : priestStatus === "inactive" ? "Inactive" : "Active"}`);
 
     let html = `<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40">
 <head><meta charset="utf-8"><title>Donation Report</title>
@@ -296,7 +347,7 @@ const DonationReport = () => {
       html += `<table class="summary-table"><tr><td class="label">Total Priests:</td><td>${summary.totalPriests}</td><td class="label">Contributors:</td><td>${summary.contributingPriests}</td><td class="label">NIL:</td><td>${summary.nilPriests}</td><td class="label">Grand Total:</td><td>${fmtINR_PDF(summary.grandTotalINR)}</td></tr></table>`;
     }
 
-    html += `<table><tr><th>Sl No</th><th>Priest Name</th><th>Date</th><th>Purpose</th><th>Currency</th><th>Amount</th><th>Total</th></tr>`;
+    html += `<table><tr><th>Sl No</th><th>Priest Name</th><th>Date</th><th>Purpose</th><th>Currency</th><th>Amount</th><th>Remarks</th><th>Total</th></tr>`;
 
     report.forEach((r, i) => {
       const donations = (!r.isNil && r.donations && r.donations.length > 0) ? r.donations : [];
@@ -311,7 +362,7 @@ const DonationReport = () => {
       const span = Math.max(donations.length, 1);
 
       if (donations.length === 0) {
-        html += `<tr><td class="priest-name" style="text-align:center">${i + 1}</td><td class="priest-name">Fr. ${r.priest.name}</td><td></td><td></td><td></td><td></td><td class="total-cell">${totalStr}</td></tr>`;
+        html += `<tr><td class="priest-name" style="text-align:center">${i + 1}</td><td class="priest-name">Fr. ${r.priest.name}</td><td></td><td></td><td></td><td></td><td></td><td class="total-cell">${totalStr}</td></tr>`;
       } else {
         donations.forEach((d, di) => {
           html += `<tr>`;
@@ -323,6 +374,7 @@ const DonationReport = () => {
           html += `<td>${d.purpose || ""}</td>`;
           html += `<td style="text-align:center">${d.currency || ""}</td>`;
           html += `<td style="text-align:right">${d.amount ? Number(d.amount).toLocaleString("en-IN") : ""}</td>`;
+          html += `<td>${d.remarks || ""}</td>`;
           if (di === 0) {
             html += `<td class="total-cell" style="vertical-align:middle" rowspan="${span}">${totalStr}</td>`;
           }
@@ -347,7 +399,8 @@ const DonationReport = () => {
     const wb = XLSX.utils.book_new();
 
     // ── Build rows matching PDF/Word format: Sl No | Priest Name | Date | Purpose | Currency | Amount | Total ──
-    const headers = ["Sl No", "Priest Name", "Date", "Purpose", "Currency", "Amount", "Total"];
+    // Columns: Sl No | Priest Name | Date | Purpose | Currency | Amount | Remarks | Total
+    const headers = ["Sl No", "Priest Name", "Date", "Purpose", "Currency", "Amount", "Remarks", "Total"];
     const rows = [];
     const merges = [];
     let rowIdx = 0; // 0-based data row index (excluding header)
@@ -368,7 +421,7 @@ const DonationReport = () => {
 
       if (donations.length === 0) {
         // NIL priest — single row
-        rows.push([i + 1, `Fr. ${r.priest.name}`, "", "", "", "", totalStr]);
+        rows.push([i + 1, `Fr. ${r.priest.name}`, "", "", "", "", "", totalStr]);
         rowIdx++;
       } else {
         donations.forEach((d, di) => {
@@ -379,6 +432,7 @@ const DonationReport = () => {
             d.purpose || "",
             d.currency || "",
             d.amount ? Number(d.amount) : "",
+            d.remarks || "",
             di === 0 ? totalStr : "",
           ]);
           rowIdx++;
@@ -390,7 +444,7 @@ const DonationReport = () => {
           const endRow = rowIdx;
           merges.push({ s: { r: startRow, c: 0 }, e: { r: endRow, c: 0 } }); // Sl No
           merges.push({ s: { r: startRow, c: 1 }, e: { r: endRow, c: 1 } }); // Priest Name
-          merges.push({ s: { r: startRow, c: 6 }, e: { r: endRow, c: 6 } }); // Total
+          merges.push({ s: { r: startRow, c: 7 }, e: { r: endRow, c: 7 } }); // Total
         }
       }
     });
@@ -410,6 +464,7 @@ const DonationReport = () => {
       { wch: 28 },  // Purpose
       { wch: 12 },  // Currency
       { wch: 14 },  // Amount
+      { wch: 24 },  // Remarks
       { wch: 24 },  // Total
     ];
 
@@ -446,7 +501,7 @@ const DonationReport = () => {
     }
     // Bold the Sl No, Priest Name, Total columns in data rows
     for (let R = 1; R < totalRows; R++) {
-      for (const C of [0, 1, 6]) {
+      for (const C of [0, 1, 7]) {
         const cellRef = XLSX.utils.encode_cell({ r: R, c: C });
         if (ws[cellRef]) {
           ws[cellRef].s = { ...ws[cellRef].s, font: { bold: true, sz: 10 } };
@@ -487,7 +542,7 @@ const DonationReport = () => {
     { accessorKey: "donationCount", header: "# Donations", size: 120, Cell: ({ row }) => (<Typography variant="body2" sx={{ fontWeight: 700, color: row.original.donationCount > 0 ? "#1a237e" : "#DC2626", textAlign: "center" }}>{row.original.donationCount}</Typography>) },
     { accessorKey: "totalAmount", header: "Total (Foreign)", size: 180, Cell: ({ row }) => { if (row.original.isNil) return <Typography variant="body2" sx={{ color: "#9CA3AF" }}>—</Typography>; return (<Box>{row.original.currencies.map((c) => { const sum = row.original.donations.filter((d) => d.currency === c).reduce((s, d) => s + d.amount, 0); return <Typography key={c} variant="body2" sx={{ fontWeight: 600 }}>{fmtCurrency(sum, c)}</Typography>; })}</Box>); } },
     { accessorKey: "totalINR", header: "Total (INR)", size: 150, Cell: ({ row }) => (<Typography variant="body2" sx={{ fontWeight: 700, color: row.original.totalINR > 0 ? "#059669" : "#DC2626" }}>{fmtINR(row.original.totalINR)}</Typography>) },
-    { accessorKey: "isNil", header: "Status", size: 130, Cell: ({ row }) => (<Chip label={row.original.isNil ? "NIL" : "Contributed"} size="small" sx={{ fontWeight: 700, fontSize: "0.72rem", backgroundColor: row.original.isNil ? "#FEE2E2" : "#D1FAE5", color: row.original.isNil ? "#DC2626" : "#059669" }} />) },
+    { accessorKey: "isNil", header: "Status", size: 160, Cell: ({ row }) => { const inactive = !wasActiveDuring(row.original.priest, fromDate, toDate); return (<Box sx={{ display: "flex", gap: 0.5, flexWrap: "wrap" }}><Chip label={row.original.isNil ? "NIL" : "Contributed"} size="small" sx={{ fontWeight: 700, fontSize: "0.72rem", backgroundColor: row.original.isNil ? "#FEE2E2" : "#D1FAE5", color: row.original.isNil ? "#DC2626" : "#059669" }} />{inactive && <Chip label="Inactive" size="small" sx={{ fontWeight: 700, fontSize: "0.72rem", backgroundColor: "#FEF3C7", color: "#D97706" }} />}</Box>); } },
     { accessorKey: "priest.phone", header: "Phone", size: 130, Cell: ({ row }) => <Typography variant="body2" sx={{ color: "#64748B" }}>{row.original.priest.phone || "—"}</Typography> },
   ], []);
 
@@ -495,6 +550,7 @@ const DonationReport = () => {
     { title: "Total Priests", value: summary.totalPriests, icon: <PersonIcon />, color: "#4f46e5" },
     { title: "Contributors", value: summary.contributingPriests, icon: <DonationIcon />, color: "#059669" },
     { title: "NIL", value: summary.nilPriests, icon: <PersonIcon />, color: "#DC2626" },
+    { title: "Inactive", value: summary.inactivePriests, icon: <PersonIcon />, color: "#D97706" },
     { title: "Grand Total (INR)", value: fmtINR(summary.grandTotalINR), icon: <RupeeIcon />, color: "#ea580c" },
     { title: "Total Donations", value: summary.grandTotalDonations, icon: <DonationIcon />, color: "#7c3aed" },
   ] : [];
@@ -505,7 +561,7 @@ const DonationReport = () => {
 
       <StyledCard sx={{ mb: 3, overflow: "visible" }}>
         <Box sx={{ p: 2.5, display: "flex", justifyContent: "space-between", alignItems: "center", cursor: "pointer" }} onClick={() => setFiltersOpen(!filtersOpen)}>
-          <Box sx={{ display: "flex", alignItems: "center", gap: 1.5 }}><FilterIcon sx={{ color: "#1a237e" }} /><Typography variant="subtitle1" sx={{ fontWeight: 700 }}>Filters</Typography>{(fromDate || toDate || country) && <Chip label="Active" size="small" sx={{ bgcolor: "#D1FAE5", color: "#059669", fontWeight: 700, fontSize: "0.68rem", height: 22 }} />}</Box>
+          <Box sx={{ display: "flex", alignItems: "center", gap: 1.5 }}><FilterIcon sx={{ color: "#1a237e" }} /><Typography variant="subtitle1" sx={{ fontWeight: 700 }}>Filters</Typography>{(fromDate || toDate || country || priestStatus !== "active") && <Chip label="Active" size="small" sx={{ bgcolor: "#D1FAE5", color: "#059669", fontWeight: 700, fontSize: "0.68rem", height: 22 }} />}</Box>
           <IconButton size="small">{filtersOpen ? <ExpandLessIcon /> : <ExpandMoreIcon />}</IconButton>
         </Box>
         <Collapse in={filtersOpen}><Divider sx={{ borderColor: "#E2E8F0" }} />
@@ -513,8 +569,9 @@ const DonationReport = () => {
             <Field label="From Date" type="date" value={fromDate} onChange={(e) => setFromDate(e.target.value)} InputLabelProps={{ shrink: true }} sx={{ minWidth: 180 }} />
             <Field label="To Date" type="date" value={toDate} onChange={(e) => setToDate(e.target.value)} InputLabelProps={{ shrink: true }} sx={{ minWidth: 180 }} />
             <Field select label="Country" value={country} onChange={(e) => setCountry(e.target.value)} sx={{ minWidth: 180 }}><MenuItem value="">All Countries</MenuItem>{countries.map((c) => <MenuItem key={c} value={c}>{c}</MenuItem>)}</Field>
+            <Field select label="Priest Status" value={priestStatus} onChange={(e) => setPriestStatus(e.target.value)} sx={{ minWidth: 180 }}><MenuItem value="active">Active</MenuItem><MenuItem value="inactive">Inactive</MenuItem><MenuItem value="all">All</MenuItem></Field>
             <GradientBtn onClick={fetch} disabled={loading} startIcon={loading ? <CircularProgress size={16} color="inherit" /> : <AssessmentIcon />}>{loading ? "Generating..." : "Generate Report"}</GradientBtn>
-            <Button variant="outlined" onClick={() => { setFromDate(""); setToDate(""); setCountry(""); }} sx={{ borderRadius: 3, fontWeight: 600, borderColor: "#C5CAE9", color: "#1a237e", textTransform: "none" }}>Clear</Button>
+            <Button variant="outlined" onClick={() => { setFromDate(""); setToDate(""); setCountry(""); setPriestStatus("active"); }} sx={{ borderRadius: 3, fontWeight: 600, borderColor: "#C5CAE9", color: "#1a237e", textTransform: "none" }}>Clear</Button>
           </Box>
         </Collapse>
       </StyledCard>
